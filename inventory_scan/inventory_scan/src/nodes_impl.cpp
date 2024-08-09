@@ -13,6 +13,7 @@
 #include "nodes_def.hpp"
 
 using namespace std::placeholders;
+using namespace std::chrono_literals;
 
 namespace qrb_ros::sample::inventory_scan
 {
@@ -21,12 +22,31 @@ PathManagerNode::PathManagerNode(std::shared_ptr<PathManager> path,
   std::shared_ptr<NaviState> navi_state)
   : rclcpp::Node("path_node"), path_manager_(path), navi_state_(navi_state)
 {
+  callback_group_ = this->create_callback_group(rclcpp::CallbackGroupType::Reentrant);
   server_ = this->create_service<PathService>(
-      "scan_path", std::bind(&PathManagerNode::service_callback, this, _1, _2, _3));
+      "scan_path", std::bind(&PathManagerNode::service_callback, this, _1, _2, _3),
+      rmw_qos_profile_services_default, callback_group_);
 
-  vp_client_ = this->create_client<VirtualPath>("virtual_path_client");
+  vp_client_ = this->create_client<VirtualPath>("virtual_path");
   tf_buffer_ = std::make_unique<tf2_ros::Buffer>(this->get_clock());
   tf_listener_ = std::make_shared<tf2_ros::TransformListener>(*tf_buffer_);
+
+  timer_ = this->create_wall_timer(2s, std::bind(&PathManagerNode::init, this), callback_group_);
+}
+
+void PathManagerNode::init()
+{
+  if (!vp_client_->wait_for_service(std::chrono::seconds(1))) {
+    RCLCPP_INFO(this->get_logger(), "wait for virtual path service avaliable..");
+    return;
+  }
+
+  timer_->cancel();
+  std::vector<uint32_t> list;
+  size_t len;
+  init_station_list(list, len);
+  init_station(list, len);
+  init_path(list, len);
 }
 
 void PathManagerNode::service_callback(const std::shared_ptr<rmw_request_id_t> request_header,
@@ -40,7 +60,7 @@ void PathManagerNode::service_callback(const std::shared_ptr<rmw_request_id_t> r
   Point2D p{ request->x, request->y, request->angle };
   Point2D cur_p;
 
-  if(navi_state_->get_state() == NaviState::NAVIGATING) {
+  if (navi_state_->get_state() == NaviState::NAVIGATING) {
     response->result = false;
     return;
   }
@@ -57,8 +77,8 @@ void PathManagerNode::service_callback(const std::shared_ptr<rmw_request_id_t> r
 
     case PathService::Request::DELETE_STATION:
       if (request->stations[0] != 0) {
-        virtual_path_delete_station(request->stations[0]);
-        result = path_manager_->delete_station(request->stations[0]);
+        result = virtual_path_delete_station(request->stations[0]);
+        path_manager_->delete_station(request->stations[0]);
       } else
         result = false;
       break;
@@ -90,7 +110,6 @@ void PathManagerNode::service_callback(const std::shared_ptr<rmw_request_id_t> r
 
     case PathService::Request::ADD_FULL_PATH:
       if (request->stations.size() > 1) {
-        virtual_path_add_full_path(request->stations);
         result = path_manager_->add_full_path(request->stations);
       } else
         result = false;
@@ -103,49 +122,179 @@ void PathManagerNode::service_callback(const std::shared_ptr<rmw_request_id_t> r
   response->result = result;
 }
 
+void PathManagerNode::init_station_list(std::vector<uint32_t>& list, size_t& len)
+{
+  // get Station List from Server
+  auto request = std::make_unique<VirtualPath::Request>();
+  request->api_id = 17;  // TODO api_id needs a MACRO
+  request->waypoint_id = 0;
+
+  std::vector<uint32_t> result_list;
+  auto response_callback = [this, &result_list](VirtualPathFuture future) {
+    std::unique_lock<std::mutex> lck(lock_);
+    auto response = future.get();
+    vp_response_ret_ = response->result;
+
+    result_list = std::vector<uint32_t>(response->waypoint_id_list.cbegin(),
+      response->waypoint_id_list.cend());
+    cv_.notify_one();
+  };
+
+  vp_client_->async_send_request(std::move(request), response_callback);
+  std::unique_lock<std::mutex> lck(lock_);
+  cv_.wait(lck);
+
+  RCLCPP_INFO(this->get_logger(), "Virual Path: init station list done");
+
+  if (vp_response_ret_ == 0) {
+    len = 0;
+    return;
+  }
+
+  len = result_list.size();
+  if (len == 0)
+    return;
+
+  list = std::vector<uint32_t>(result_list.cbegin(), result_list.cend());
+}
+
+void PathManagerNode::init_station(const std::vector<uint32_t>& list, size_t len)
+{
+  if (len == 0)
+    return;
+
+  Point2D p;
+  auto response_callback = [this, &p](VirtualPathFuture future) {
+    std::unique_lock<std::mutex> lck(lock_);
+    auto response = future.get();
+    vp_response_ret_ = response->result;
+
+    p.x = response->waypoint.x;
+    p.y = response->waypoint.y;
+    p.angle = response->waypoint.z;
+    cv_.notify_one();
+  };
+
+  for (size_t idx = 0; idx < len; idx++) {
+    // get Station List from Server
+    auto request = std::make_unique<VirtualPath::Request>();
+    request->api_id = 18;  // TODO api_id needs a MACRO
+    request->waypoint_id = list[idx];
+
+    vp_client_->async_send_request(std::move(request), response_callback);
+    {
+      std::unique_lock<std::mutex> lck(lock_);
+      cv_.wait(lck);
+    }
+
+    if (vp_response_ret_ == 0) {
+      continue;
+    }
+
+    path_manager_->add_station(list[idx], p);
+  }
+
+  RCLCPP_INFO(this->get_logger(), "Virual Path: init station done");
+}
+
+void PathManagerNode::init_path(const std::vector<uint32_t>& list, size_t len)
+{
+  if(len == 0)
+    return;
+
+  std::vector<uint32_t> connections;
+  auto response_callback = [this, &connections](VirtualPathFuture future) {
+    std::unique_lock<std::mutex> lck(lock_);
+    auto response = future.get();
+    vp_response_ret_ = response->result;
+    connections = std::vector<uint32_t>(response->adjacent_waypoints.cbegin(),
+                                        response->adjacent_waypoints.cend());
+    cv_.notify_one();
+  };
+
+  for(size_t idx = 0; idx < len; idx++) {
+    //get Station List from Server
+    auto request = std::make_unique<VirtualPath::Request>();
+    request->api_id = 21;  // TODO api_id needs a MACRO
+    request->waypoint_id = list[idx];
+
+    vp_client_->async_send_request(std::move(request), response_callback);
+    {
+      std::unique_lock<std::mutex> lck(lock_);
+      cv_.wait(lck);
+    }
+
+    if(vp_response_ret_ == 0) {
+      continue;
+    }
+
+    size_t num = connections.size();
+    RCLCPP_INFO(this->get_logger(), "Path: init path %u with %lu connections", list[idx], num);
+
+    if(num == 0)
+      continue;
+
+    for(size_t i = 0; i < num; i++) {
+      path_manager_->add_path(list[idx], connections[i]);
+    }
+  }
+
+  RCLCPP_INFO(this->get_logger(), "Virual Path: init path done");
+}
+
 uint32_t PathManagerNode::virtual_path_add_station(const Point2D & pos)
 {
-#if 0
   geometry_msgs::msg::Vector3 vector;
   vector.x = pos.x;
   vector.y = pos.y;
   vector.z = pos.angle;
 
   auto request = std::make_unique<VirtualPath::Request>();
-  request->api_id = 1; //TODO api_id needs a MACRO
+  request->api_id = 15;  // TODO api_id needs a MACRO
   request->waypoint_id = 0;
   request->waypoint = vector;
 
-  auto future = vp_client_->async_send_request(std::move(request));
-  auto status = future.wait_for(std::chrono::seconds(2));
-  if (status != std::future_status::ready) {
-    RCLCPP_INFO(this->get_logger(), "virtual service response timeout");
-    return 0;
-  }
+  uint32_t id = 0;
+  auto vp_response_callback = [this, &id](VirtualPathFuture future) {
+    std::unique_lock<std::mutex> lck(lock_);
+    auto response = future.get();
+    vp_response_ret_ = response->result;
+    id = response->waypoint_id;
+    cv_.notify_one();
+  };
 
-  auto response = future.get();
-  return response->waypoint_id;
-#else  // for test only
-  static uint32_t id = 1;
-  return id++;
-#endif
+  vp_client_->async_send_request(std::move(request), std::move(vp_response_callback));
+  std::unique_lock<std::mutex> lck(lock_);
+  cv_.wait(lck);
+
+  RCLCPP_INFO(this->get_logger(), "Path: add station %u", id);
+
+  return id;
 }
 
-uint32_t PathManagerNode::virtual_path_delete_station(uint32_t id)
+bool PathManagerNode::virtual_path_delete_station(uint32_t id)
 {
   auto request = std::make_unique<VirtualPath::Request>();
-  request->api_id = 2;  // TODO api_id needs a MACRO
+  request->api_id = 16;  // TODO api_id needs a MACRO
   request->waypoint_id = id;
 
-  auto future = vp_client_->async_send_request(std::move(request));
-  auto status = future.wait_for(std::chrono::seconds(2));
-  if (status != std::future_status::ready) {
-    RCLCPP_INFO(this->get_logger(), "virtual service response timeout");
-    return 0;
-  }
+  auto response_callback = [this](VirtualPathFuture future) {
+    std::unique_lock<std::mutex> lck(lock_);
+    auto response = future.get();
+    vp_response_ret_ = response->result;
 
-  auto response = future.get();
-  return response->result;
+    cv_.notify_one();
+  };
+  vp_client_->async_send_request(std::move(request), response_callback);
+  std::unique_lock<std::mutex> lck(lock_);
+  cv_.wait(lck);
+
+  RCLCPP_INFO(this->get_logger(), "Path: delete station %u", id);
+
+  if (vp_response_ret_ > 0)
+    return true;
+  else
+    return false;
 }
 
 bool PathManagerNode::query_pose(Point2D & pos)
@@ -172,11 +321,57 @@ bool PathManagerNode::query_pose(Point2D & pos)
   return true;
 }
 
-void PathManagerNode::virtual_path_add_path(uint32_t id1, uint32_t id2) {}
+bool PathManagerNode::virtual_path_add_path(uint32_t id1, uint32_t id2)
+{
+  auto request = std::make_unique<VirtualPath::Request>();
+  request->api_id = 19;  // TODO api_id needs a MACRO
+  request->waypoint_id = id1;
+  request->adjacent_waypoints.push_back(id2);
 
-void PathManagerNode::virtual_path_delete_path(uint32_t id1, uint32_t id2) {}
+  auto response_callback = [this](VirtualPathFuture future) {
+    std::unique_lock<std::mutex> lck(lock_);
+    auto response = future.get();
+    vp_response_ret_ = response->result;
 
-void PathManagerNode::virtual_path_add_full_path(const std::vector<uint32_t> & path) {}
+    cv_.notify_one();
+  };
+  vp_client_->async_send_request(std::move(request), response_callback);
+  std::unique_lock<std::mutex> lck(lock_);
+  cv_.wait(lck);
+
+  RCLCPP_INFO(this->get_logger(), "Path: add path %u --> %u", id1, id2);
+
+  if (vp_response_ret_ > 0)
+    return true;
+  else
+    return false;
+}
+
+bool PathManagerNode::virtual_path_delete_path(uint32_t id1, uint32_t id2)
+{
+  auto request = std::make_unique<VirtualPath::Request>();
+  request->api_id = 20;  // TODO api_id needs a MACRO
+  request->waypoint_id = id1;
+  request->adjacent_waypoints.push_back(id2);
+
+  auto response_callback = [this](VirtualPathFuture future) {
+    std::unique_lock<std::mutex> lck(lock_);
+    auto response = future.get();
+    vp_response_ret_ = response->result;
+
+    cv_.notify_one();
+  };
+  vp_client_->async_send_request(std::move(request), response_callback);
+  std::unique_lock<std::mutex> lck(lock_);
+  cv_.wait(lck);
+
+  RCLCPP_INFO(this->get_logger(), "Path: delete path %u --> %u", id1, id2);
+
+  if (vp_response_ret_ > 0)
+    return true;
+  else
+    return false;
+}
 
 // --------------- Class ScanNode ---------------------------- //
 ScanNode::ScanNode(std::shared_ptr<SyncState> sync_state,
@@ -253,12 +448,12 @@ void ScanNode::feedback_callback(GoalHandleVision::SharedPtr,
       std::string::size_type label_s = feedback->contents[idx].find_first_of(":");
       std::string::size_type label_e = feedback->contents[idx].find_first_of(",");
       bool is_goods;
-      if(label_e >= label_s) {
+      if (label_e >= label_s) {
         is_goods = false;
-	RCLCPP_INFO_STREAM(this->get_logger(), "process qr code msg: shelf string");
+        RCLCPP_INFO_STREAM(this->get_logger(), "process qr code msg: shelf string");
       } else {
         is_goods = true;
-	RCLCPP_INFO_STREAM(this->get_logger(), "process qr code msg: goods string");
+        RCLCPP_INFO_STREAM(this->get_logger(), "process qr code msg: goods string");
       }
 
       RCLCPP_INFO_STREAM(this->get_logger(), "process qr code msg:" << feedback->contents[idx]);
@@ -290,12 +485,28 @@ void ScanNode::result_callback(const GoalHandleVision::WrappedResult & result)
 // --------------- Class NaviNode ---------------------------- //
 NaviNode::NaviNode(std::shared_ptr<NaviState> navi_state, std::shared_ptr<PathManager> path,
   std::shared_ptr<SyncState> sync_state)
-  : Node("navi_node"), navi_state_(navi_state), path_(path), sync_state_(sync_state)
+  : Node("navi_node"), navi_state_(navi_state), path_(path), sync_state_(sync_state),navi_server_ready_(false)
 {
+  callback_group_ = this->create_callback_group(rclcpp::CallbackGroupType::Reentrant);
   navi_server_ = this->create_service<NaviService>(
-      "scan_control", std::bind(&NaviNode::service_callback, this, _1, _2, _3));
+      "scan_control", std::bind(&NaviNode::service_callback, this, _1, _2, _3),
+      rmw_qos_profile_services_default, callback_group_);
 
-  navi_client_ = rclcpp_action::create_client<NavigateToPose>(this, "navi_client");
+  navi_client_ = rclcpp_action::create_client<NavigateToPose>(this, "cmd");
+
+  timer_ = this->create_wall_timer(1s, std::bind(&NaviNode::init, this), callback_group_);
+}
+
+void NaviNode::init()
+{
+  //request navigation server
+  if (!navi_client_->wait_for_action_server(std::chrono::seconds(1))) {
+    RCLCPP_ERROR(this->get_logger(), "amr action server is not available");
+    return;
+  }
+
+  navi_server_ready_ = true;
+  timer_->cancel();
 }
 
 void NaviNode::service_callback(const std::shared_ptr<rmw_request_id_t> request_header,
@@ -318,9 +529,7 @@ void NaviNode::service_callback(const std::shared_ptr<rmw_request_id_t> request_
         result = NaviService::Response::NAVI_NOT_READY;
       }
       else {
-        //request navigation server
-        //if (!navi_client_->wait_for_action_server(std::chrono::seconds(1))) {
-	      if(0){
+        if (!navi_server_ready_) {
           RCLCPP_ERROR(this->get_logger(), "amr action server is not available");
           result = NaviService::Response::NAVI_NOT_READY;
         } else {
@@ -338,6 +547,8 @@ void NaviNode::service_callback(const std::shared_ptr<rmw_request_id_t> request_
         navi_state_->set_state(NaviState::GOING_HOME);
         if(goal_handle_ != nullptr)
           navi_client_->async_cancel_goal(goal_handle_);
+        //going home
+        std::thread{ std::bind(&NaviNode::go_home, this) }.detach();
       } else
         result = false;
       break;
@@ -349,70 +560,173 @@ void NaviNode::service_callback(const std::shared_ptr<rmw_request_id_t> request_
   response->result = result;
 }
 
-void NaviNode::execute(const std::vector<uint32_t>& full_path)
+void NaviNode::go_home()
 {
-  RCLCPP_INFO(this->get_logger(), "navigation starts...");
-  //send 1st goal
-  std::this_thread::sleep_for(std::chrono::seconds(5));
+  RCLCPP_INFO(this->get_logger(), "inventory scan navi going home...");
 
-  //test code
-  //start scan
-  sync_state_->start();
+  auto pose_msg = geometry_msgs::msg::PoseStamped();
+  pose_msg.header.stamp = this->now();
+  pose_msg.header.frame_id = "world";
 
-  //waiting for 1st phase (p2p)
-  while(navi_state_->get_state() == NaviState::NAVIGATING)
-    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  //home
+  pose_msg.pose.position.x = 0.0;
+  pose_msg.pose.position.y = 0.0;
+  pose_msg.pose.position.z = 0.0;
 
-  if(navi_state_->get_state() == NaviState::GOING_HOME) {
-    //going home
-    sync_state_->stop();
-    navi_state_->set_state(NaviState::IDLE);
-    return;
-  } else {
-    //done 1st phase
-  }
+  tf2::Quaternion q;
+  q.setRPY(0.0, 0.0, 0.0);
 
-  //send 2nd goal. TBD
+  pose_msg.pose.orientation.x = q.x();
+  pose_msg.pose.orientation.y = q.y();
+  pose_msg.pose.orientation.z = q.z();
+  pose_msg.pose.orientation.w = q.w();
 
-  //waiting for 2nd pahse (follow path)
-  while(navi_state_->get_state() == NaviState::NAVIGATING)
-    std::this_thread::sleep_for(std::chrono::milliseconds(200));
-
-  if(navi_state_->get_state() == NaviState::GOING_HOME) {
-    //going home
-    navi_state_->set_state(NaviState::IDLE);
-    return;
-  } else {
-    //done 2nd phase
-  }
-
-  //send 3rd goal. TBD
-
-  //waiting for 3rd pahse (p2p)
-  while(navi_state_->get_state() == NaviState::NAVIGATING)
-    std::this_thread::sleep_for(std::chrono::seconds(1));
-
-  if(navi_state_->get_state() == NaviState::GOING_HOME) {
-    //going home
-    navi_state_->set_state(NaviState::IDLE);
-    return;
-  } else {
-    //done 3rd phase
-  }
-
-  RCLCPP_INFO(this->get_logger(), "navigation done");
-#if 0
   auto goal_msg = std::make_shared<NavigateToPose::Goal>();
-  //goal_msg->goal = 10;
+  goal_msg->command = 3; //Command::P2PNAV;
+  goal_msg->goal = pose_msg;
 
   auto send_goal_options = rclcpp_action::Client<NavigateToPose>::SendGoalOptions();
   send_goal_options.goal_response_callback =
-      std::bind(&ScanNode::goal_response_callback, this, _1);
-  send_goal_options.feedback_callback = std::bind(&ScanNode::feedback_callback, this, _1, _2);
-  send_goal_options.result_callback = std::bind(&ScanNode::result_callback, this, _1);
+      std::bind(&NaviNode::navi_goal_response_callback, this, _1);
+  send_goal_options.feedback_callback = std::bind(&NaviNode::navi_feedback_callback, this, _1, _2);
+  send_goal_options.result_callback = std::bind(&NaviNode::navi_result_callback, this, _1);
 
   navi_client_->async_send_goal(*goal_msg, send_goal_options);
-#endif
+  navi_result_ = NaviNode::NAVI_START;
+  //wait finish
+  {
+    std::unique_lock<std::mutex> lck(lock_);
+    while (navi_result_ == NaviNode::NAVI_START) { cv_.wait(lck); }
+  }
+
+  if (navi_result_ == NaviNode::NAVI_ERROR) {
+    navi_state_->set_state(NaviState::NAVI_ERR);
+    return;
+  }
+
+  navi_state_->set_state(NaviState::IDLE);
+}
+
+void NaviNode::execute(const std::vector<uint32_t>& full_path)
+{
+  RCLCPP_INFO(this->get_logger(), "inventory scan starts navigation...");
+
+  //send 1st goal, p2p navi
+  Point2D p;
+  path_->get_station(full_path[0], p);
+  auto pose_msg = geometry_msgs::msg::PoseStamped();
+  pose_msg.header.stamp = this->now();
+  pose_msg.header.frame_id = "world";
+
+  pose_msg.pose.position.x = p.x;
+  pose_msg.pose.position.y = p.y;
+  pose_msg.pose.position.z = 0.0;
+
+  tf2::Quaternion q;
+  q.setRPY(0.0, 0.0, p.angle);
+
+  pose_msg.pose.orientation.x = q.x();
+  pose_msg.pose.orientation.y = q.y();
+  pose_msg.pose.orientation.z = q.z();
+  pose_msg.pose.orientation.w = q.w();
+
+  auto goal_msg = std::make_shared<NavigateToPose::Goal>();
+  goal_msg->command = 3; //Command::P2PNAV;
+  goal_msg->goal = pose_msg;
+
+  auto send_goal_options = rclcpp_action::Client<NavigateToPose>::SendGoalOptions();
+  send_goal_options.goal_response_callback =
+      std::bind(&NaviNode::navi_goal_response_callback, this, _1);
+  send_goal_options.feedback_callback = std::bind(&NaviNode::navi_feedback_callback, this, _1, _2);
+  send_goal_options.result_callback = std::bind(&NaviNode::navi_result_callback, this, _1);
+
+  navi_client_->async_send_goal(*goal_msg, send_goal_options);
+  navi_result_ = NaviNode::NAVI_START;
+  //wait finish
+  {
+    std::unique_lock<std::mutex> lck(lock_);
+    while (navi_result_ == NaviNode::NAVI_START) { cv_.wait(lck); }
+  }
+
+  if (navi_result_ == NaviNode::NAVI_ERROR) {
+    navi_state_->set_state(NaviState::NAVI_ERR);
+    return;
+  }
+
+  //start scan
+  sync_state_->start();
+
+  //send 2nd goal. follow path
+  goal_msg = std::make_shared<NavigateToPose::Goal>();
+  goal_msg->command = 6; //Command::FOLLOW_PATH;
+  goal_msg->goal_id = full_path[full_path.size() - 1];
+  for (size_t idx = 0; idx < full_path.size() - 1; idx++) {
+    goal_msg->passing_waypoint_ids.push_back(full_path[idx]);
+  }
+
+  send_goal_options = rclcpp_action::Client<NavigateToPose>::SendGoalOptions();
+  send_goal_options.goal_response_callback =
+      std::bind(&NaviNode::navi_goal_response_callback, this, _1);
+  send_goal_options.feedback_callback = std::bind(&NaviNode::navi_feedback_callback, this, _1, _2);
+  send_goal_options.result_callback = std::bind(&NaviNode::navi_result_callback, this, _1);
+
+  navi_client_->async_send_goal(*goal_msg, send_goal_options);
+  navi_result_ = NaviNode::NAVI_START;
+
+  //waiting for 2nd pahse (follow path)
+  {
+    std::unique_lock<std::mutex> lck(lock_);
+    while (navi_result_ == NaviNode::NAVI_START) { cv_.wait(lck); }
+  }
+
+  sync_state_->stop();
+
+  if (navi_result_ == NaviNode::NAVI_ERROR) {
+    navi_state_->set_state(NaviState::NAVI_ERR);
+    return;
+  }
+
+  //send 3rd goal, going home
+  pose_msg = geometry_msgs::msg::PoseStamped();
+  pose_msg.header.stamp = this->now();
+  pose_msg.header.frame_id = "world";
+
+  //home
+  pose_msg.pose.position.x = 0.0;
+  pose_msg.pose.position.y = 0.0;
+  pose_msg.pose.position.z = 0.0;
+
+  q.setRPY(0.0, 0.0, 0.0);
+
+  pose_msg.pose.orientation.x = q.x();
+  pose_msg.pose.orientation.y = q.y();
+  pose_msg.pose.orientation.z = q.z();
+  pose_msg.pose.orientation.w = q.w();
+
+  goal_msg = std::make_shared<NavigateToPose::Goal>();
+  goal_msg->command = 3; //Command::P2PNAV;
+  goal_msg->goal = pose_msg;
+
+
+  send_goal_options = rclcpp_action::Client<NavigateToPose>::SendGoalOptions();
+  send_goal_options.goal_response_callback =
+      std::bind(&NaviNode::navi_goal_response_callback, this, _1);
+  send_goal_options.feedback_callback = std::bind(&NaviNode::navi_feedback_callback, this, _1, _2);
+  send_goal_options.result_callback = std::bind(&NaviNode::navi_result_callback, this, _1);
+
+  navi_client_->async_send_goal(*goal_msg, send_goal_options);
+  navi_result_ = NaviNode::NAVI_START;
+  //wait finish
+  {
+    std::unique_lock<std::mutex> lck(lock_);
+    while (navi_result_ == NaviNode::NAVI_START) { cv_.wait(lck); }
+  }
+
+  if (navi_result_ == NaviNode::NAVI_ERROR) {
+    navi_state_->set_state(NaviState::NAVI_ERR);
+    return;
+  }
+
   navi_state_->set_state(NaviState::IDLE);
 }
 
@@ -421,6 +735,11 @@ void NaviNode::navi_goal_response_callback(GoalHandleNavigate::SharedPtr goal_ha
   if (!goal_handle) {
     RCLCPP_ERROR(this->get_logger(), "navi goal was rejected by server");
     goal_handle_ = nullptr;
+    {
+      std::unique_lock<std::mutex> lck(lock_);
+      navi_result_ = NaviNode::NAVI_ERROR;
+      cv_.notify_all();
+    }
   } else {
     RCLCPP_INFO(this->get_logger(), "navi goal accepted by server!");
     goal_handle_ = goal_handle;
@@ -437,9 +756,19 @@ void NaviNode::navi_result_callback(const GoalHandleNavigate::WrappedResult & re
 {
   switch (result.code) {
     case rclcpp_action::ResultCode::SUCCEEDED:
+      {
+        std::unique_lock<std::mutex> lck(lock_);
+        navi_result_ = NaviNode::NAVI_FINISH;
+        cv_.notify_all();
+      }
       break;
     case rclcpp_action::ResultCode::ABORTED:
       RCLCPP_ERROR(this->get_logger(), "goal was aborted");
+      {
+        std::unique_lock<std::mutex> lck(lock_);
+        navi_result_ = NaviNode::NAVI_ERROR;
+        cv_.notify_all();
+      }
       return;
     case rclcpp_action::ResultCode::CANCELED:
       RCLCPP_ERROR(this->get_logger(), "goal was canceled");
@@ -474,7 +803,7 @@ void PubNode::publish_msgs()
   goods_->get_goods_info(goods, warn_msg);
 
   size_t max_idx = goods.size();
-  RCLCPP_INFO_STREAM(this->get_logger(), "public scan result, goods info: " << max_idx);
+  //RCLCPP_INFO_STREAM(this->get_logger(), "public scan result, goods info: " << max_idx);
   size_t idx;
   if(max_idx > 0) {
      msg->goods_info.resize(max_idx);
@@ -485,7 +814,7 @@ void PubNode::publish_msgs()
   }
 
   max_idx = warn_msg.size();
-  RCLCPP_INFO_STREAM(this->get_logger(), "public scan result, warning info: " << max_idx);
+  //RCLCPP_INFO_STREAM(this->get_logger(), "public scan result, warning info: " << max_idx);
   if(max_idx > 0) {
     msg->warnings.resize(max_idx);
     for(idx = 0; idx < max_idx; ++idx) {
@@ -544,7 +873,7 @@ void SubNode::tf_timer_cb()
     cur_pose = tf_buffer_->lookupTransform("map", "base_link",
       tf2::TimePoint(std::chrono::nanoseconds(0)));
 
-  } catch (tf2::TransformException & ex) {
+  } catch (tf2::TransformException& ex) {
     RCLCPP_ERROR(this->get_logger(), "Error querying transform: %s", ex.what());
     return;
   }
@@ -590,7 +919,7 @@ void SubNode::map_cb(nav_msgs::msg::OccupancyGrid::ConstSharedPtr map)
     }
   }
   cv::Mat rgb_mat;
-  cvtColor(mat,rgb_mat,CV_GRAY2RGB);
+  cvtColor(mat, rgb_mat, CV_GRAY2RGB);
   map_manager_->update_static(rgb_mat, resolution, origin_x, origin_y);
 }
 
