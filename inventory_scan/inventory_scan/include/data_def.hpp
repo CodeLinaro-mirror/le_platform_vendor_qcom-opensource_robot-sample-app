@@ -36,6 +36,7 @@ public:
 
   PathManager() = default;
   bool add_station(uint32_t id, const Point2D& pos);
+  void get_station(uint32_t id, Point2D& pos);
   bool delete_station(uint32_t id);
   void get_stations(std::unordered_map<uint32_t, Point2D>& station);
   bool add_path(uint32_t id1, uint32_t id2);
@@ -57,8 +58,8 @@ class NaviState
 public:
   const static uint32_t IDLE = 0;
   const static uint32_t NAVIGATING = 1;
-  const static uint32_t NAVI_PHASE_DONE = 2;
-  const static uint32_t GOING_HOME = 3;
+  const static uint32_t GOING_HOME = 2;
+  const static uint32_t NAVI_ERR = 3;
 
   NaviState();
   uint32_t get_state(void);

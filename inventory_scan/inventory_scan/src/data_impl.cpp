@@ -17,10 +17,19 @@ bool PathManager::add_station(uint32_t id, const Point2D & pos)
   auto ret = station_.insert({ id, pos });
   lock_.unlock();
 
+  std::cout << "add station: " << id <<std::endl;
+
   if (!ret.second)
     return false;
   else
     return true;
+}
+
+void PathManager::get_station(uint32_t id, Point2D& pos)
+{
+  lock_.lock();
+  pos = station_.at(id);
+  lock_.unlock();
 }
 
 bool PathManager::delete_station(uint32_t id)
@@ -372,12 +381,13 @@ void MapManager::pose_to_pixel(const Point2D & pose,
     double ori_y,
     const cv::Mat & map)
 {
-  float x = (float)(pose.x - ori_x);
-  float y = (float)(pose.y - ori_y);
+  double x = pose.x - ori_x;
+  double y = pose.y - ori_y;
 
   // point to pixel in image
   pixel.x = static_cast<int>(x / res + 0.5);
-  pixel.y = map.rows - static_cast<int>(y / res + 0.5);
+  //pixel.y = map.rows - static_cast<int>(y / res + 0.5);
+  pixel.y = static_cast<int>(y / res + 0.5);
 }
 
 bool MapManager::is_pixel_in_image(const cv::Point & pixel, const cv::Mat & image)

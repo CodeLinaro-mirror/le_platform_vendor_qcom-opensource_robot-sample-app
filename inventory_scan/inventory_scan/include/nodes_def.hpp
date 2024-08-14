@@ -33,6 +33,7 @@ class PathManagerNode : public rclcpp::Node
 public:
   using PathService = inventory_scan_msgs::srv::ScanPath;
   using VirtualPath = qrb_ros_navigation_msgs::srv::VirtualPath;
+  using VirtualPathFuture = rclcpp::Client<VirtualPath>::SharedFuture;
   explicit PathManagerNode(std::shared_ptr<PathManager> path,
     std::shared_ptr<NaviState> navi_state);
   ~PathManagerNode() = default;
@@ -45,17 +46,26 @@ private:
   rclcpp::Client<VirtualPath>::SharedPtr vp_client_{ nullptr };
   std::unique_ptr<tf2_ros::Buffer> tf_buffer_;
   std::shared_ptr<tf2_ros::TransformListener> tf_listener_;
+  rclcpp::TimerBase::SharedPtr timer_;
+  rclcpp::CallbackGroup::SharedPtr callback_group_;
+  std::mutex lock_;
+  std::condition_variable cv_;
+  uint8_t vp_response_ret_;
 
   void service_callback(const std::shared_ptr<rmw_request_id_t> request_header,
       const std::shared_ptr<PathService::Request> request,
       std::shared_ptr<PathService::Response> response);
 
-  uint32_t virtual_path_add_station(const Point2D & pos);
-  uint32_t virtual_path_delete_station(uint32_t id);
-  bool query_pose(Point2D & pos);
-  void virtual_path_add_path(uint32_t id1, uint32_t id2);
-  void virtual_path_delete_path(uint32_t id1, uint32_t id2);
-  void virtual_path_add_full_path(const std::vector<uint32_t> & path);
+  void init_station_list(std::vector<uint32_t>& list, size_t& len);
+  void init_station(const std::vector<uint32_t>& list, size_t len);
+  void init_path(const std::vector<uint32_t>& list, size_t len);
+  uint32_t virtual_path_add_station(const Point2D& pos);
+  bool virtual_path_delete_station(uint32_t id);
+  bool query_pose(Point2D& pos);
+  bool virtual_path_add_path(uint32_t id1, uint32_t id2);
+  bool virtual_path_delete_path(uint32_t id1, uint32_t id2);
+
+  void init();
 };
 
 class ScanNode : public rclcpp::Node
@@ -72,7 +82,7 @@ private:
   void goal_response_callback(GoalHandleVision::SharedPtr handle);
   void feedback_callback(GoalHandleVision::SharedPtr handle,
       const std::shared_ptr<const VisionAction::Feedback> feedback);
-  void result_callback(const GoalHandleVision::WrappedResult & result);
+  void result_callback(const GoalHandleVision::WrappedResult& result);
 
   void execute(void);
   std::shared_ptr<SyncState> sync_state_;
@@ -83,6 +93,11 @@ private:
 class NaviNode : public rclcpp::Node
 {
 public:
+  const static uint32_t NAVI_IDLE = 0;
+  const static uint32_t NAVI_START = 1;
+  const static uint32_t NAVI_FINISH = 2;
+  const static uint32_t NAVI_ERROR = 3;
+
   using NaviService = inventory_scan_msgs::srv::ScanControl;
 
   // navigation includes p2p and followpth
@@ -103,6 +118,7 @@ private:
       std::shared_ptr<NaviService::Response> response);
 
   void execute(const std::vector<uint32_t>& full_path);
+  void go_home();
   // for Navigation Action client
   rclcpp_action::Client<NavigateToPose>::SharedPtr navi_client_{ nullptr };
   GoalHandleNavigate::SharedPtr goal_handle_;
@@ -110,21 +126,31 @@ private:
   void navi_feedback_callback(GoalHandleNavigate::SharedPtr,
       const std::shared_ptr<const NavigateToPose::Feedback> feedback);
   void navi_result_callback(const GoalHandleNavigate::WrappedResult & result);
+  void init();
 
   // compute path service client
   rclcpp::Client<ComputeFollowPath>::SharedPtr fp_client_{ nullptr };
   rclcpp::Client<ComputeP2pPath>::SharedPtr p2p_client_{ nullptr };
 
+  rclcpp::TimerBase::SharedPtr timer_;
+  rclcpp::CallbackGroup::SharedPtr callback_group_;
+
   std::shared_ptr<NaviState> navi_state_;
   std::shared_ptr<PathManager> path_;
   std::shared_ptr<SyncState> sync_state_;
+
+  uint32_t navi_result_;
+  bool navi_server_ready_;
+  std::mutex lock_;
+  std::condition_variable cv_;
 };
 
 class PubNode : public rclcpp::Node
 {
 public:
   explicit PubNode(std::shared_ptr<MapManager> map_manager,
-    std::shared_ptr<NaviState> navi_state, std::shared_ptr<GoodsManager> goods);
+                   std::shared_ptr<NaviState> navi_state,
+                   std::shared_ptr<GoodsManager> goods);
 
 private:
   rclcpp::Publisher<inventory_scan_msgs::msg::ScanResult>::SharedPtr result_pub_;
